@@ -307,14 +307,21 @@ void transcription_filter_update(void *data, obs_data_t *s)
 		}
 	}
 #endif
-	gf->save_to_file = obs_data_get_bool(s, "file_output_enable");
-	gf->save_srt = obs_data_get_bool(s, "subtitle_save_srt");
-	gf->truncate_output_file = obs_data_get_bool(s, "truncate_output_file");
-	gf->save_only_while_recording = obs_data_get_bool(s, "only_while_recording");
-	gf->rename_file_to_match_recording = obs_data_get_bool(s, "rename_file_to_match_recording");
-	// Get the current timestamp using the system clock
-	gf->start_timestamp_ms = now_ms();
-	gf->sentence_number = 1;
+	{
+		std::lock_guard<std::mutex> file_lock(gf->file_output_mutex);
+		gf->save_to_file = obs_data_get_bool(s, "file_output_enable");
+		gf->save_original_output_file = obs_data_get_bool(s, "save_original_output_file");
+		gf->save_srt = obs_data_get_bool(s, "subtitle_save_srt");
+		gf->truncate_output_file = obs_data_get_bool(s, "truncate_output_file");
+		gf->save_only_while_recording = obs_data_get_bool(s, "only_while_recording");
+		gf->rename_file_to_match_recording =
+			obs_data_get_bool(s, "rename_file_to_match_recording");
+		// Get the current timestamp using the system clock
+		gf->start_timestamp_ms = now_ms();
+		gf->sentence_number = 1;
+		gf->original_sentence_number = 1;
+		gf->last_original_output_path.clear();
+	}
 	gf->process_while_muted = obs_data_get_bool(s, "process_while_muted");
 	gf->min_sub_duration = (int)obs_data_get_int(s, "min_sub_duration");
 	gf->max_sub_duration = (int)obs_data_get_int(s, "max_sub_duration");
@@ -344,6 +351,7 @@ void transcription_filter_update(void *data, obs_data_t *s)
 	}
 
 	if (gf->save_to_file) {
+		std::lock_guard<std::mutex> file_lock(gf->file_output_mutex);
 		gf->output_file_path = "";
 		// set the output file path
 		const char *output_file_path = obs_data_get_string(s, "subtitle_output_filename");
@@ -585,6 +593,16 @@ void transcription_filter_update(void *data, obs_data_t *s)
 				gf->whisper_params.detect_language = true;
 			}
 		}
+		{
+			std::lock_guard<std::mutex> file_lock(gf->file_output_mutex);
+			const std::string new_input_language =
+				gf->whisper_params.language != nullptr ? gf->whisper_params.language
+								       : "auto";
+			if (new_input_language != gf->input_language) {
+				gf->input_language = new_input_language;
+				gf->last_detected_language.clear();
+			}
+		}
 
 		if (gf->vad) {
 			const float vad_threshold = (float)obs_data_get_double(s, "vad_threshold");
@@ -635,6 +653,8 @@ void *transcription_filter_create(obs_data_t *settings, obs_source_t *filter)
 	gf->max_sub_duration = (int)obs_data_get_int(settings, "max_sub_duration");
 	gf->last_sub_render_time = now_ms();
 	gf->log_level = (int)obs_data_get_int(settings, "log_level");
+	gf->save_to_file = obs_data_get_bool(settings, "file_output_enable");
+	gf->save_original_output_file = obs_data_get_bool(settings, "save_original_output_file");
 	gf->save_srt = obs_data_get_bool(settings, "subtitle_save_srt");
 	gf->truncate_output_file = obs_data_get_bool(settings, "truncate_output_file");
 	gf->save_only_while_recording = obs_data_get_bool(settings, "only_while_recording");

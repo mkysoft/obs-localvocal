@@ -8,8 +8,10 @@
 
 #include <curl/curl.h>
 
+#include <atomic>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <regex>
 #include <string>
 #include <vector>
@@ -139,14 +141,43 @@ void send_sentence_to_cloud_translation_async(const std::string &sentence,
 	}).detach();
 }
 
-void send_sentence_to_file(struct transcription_filter_data *gf,
-			   const DetectionResultWithText &result, const std::string &sentence,
-			   const std::string &file_path, bool bump_sentence_number)
+static std::string resolve_original_language_code(const struct transcription_filter_data *gf,
+						  const std::string &detected_language)
+{
+	if (gf != nullptr) {
+		std::string configured = gf->input_language;
+		if (configured.empty() && gf->whisper_params.language != nullptr) {
+			configured = gf->whisper_params.language;
+		}
+		if (!configured.empty() && configured != "auto" && configured != "unknown") {
+			return configured;
+		}
+	}
+	if (!detected_language.empty() && detected_language != "auto" &&
+	    detected_language != "unknown") {
+		return detected_language;
+	}
+	if (gf != nullptr && !gf->last_detected_language.empty() &&
+	    gf->last_detected_language != "auto" && gf->last_detected_language != "unknown") {
+		return gf->last_detected_language;
+	}
+	return "original";
+}
+
+static bool write_sentence_to_file_locked(struct transcription_filter_data *gf,
+					  const DetectionResultWithText &result,
+					  const std::string &sentence,
+					  const std::filesystem::path &file_path,
+					  size_t &sentence_number, bool bump_sentence_number)
 {
 	// Check if we should save the sentence
 	if (gf->save_only_while_recording && !obs_frontend_recording_active()) {
 		// We are not recording, do not save the sentence to file
-		return;
+		return false;
+	}
+
+	if (file_path.empty()) {
+		return false;
 	}
 
 	// should the file be truncated?
@@ -156,55 +187,87 @@ void send_sentence_to_file(struct transcription_filter_data *gf,
 	} else {
 		openmode |= std::ios::app;
 	}
+
+	const std::string file_path_utf8 = path_to_utf8(file_path);
+
 	if (!gf->save_srt) {
 		obs_log(gf->log_level, "Saving sentence '%s' to file %s", sentence.c_str(),
-			gf->output_file_path.c_str());
+			file_path_utf8.c_str());
 		// Write raw sentence to text file (non-srt format)
 		try {
 			std::ofstream output_file(file_path, openmode);
+			if (!output_file.is_open()) {
+				obs_log(LOG_ERROR, "Failed to open output file: %s",
+					file_path_utf8.c_str());
+				return false;
+			}
 			output_file << sentence << std::endl;
 			output_file.close();
-		} catch (const std::ofstream::failure &e) {
+			return true;
+		} catch (const std::exception &e) {
 			obs_log(LOG_ERROR, "Exception opening/writing/closing file: %s", e.what());
+			return false;
 		}
 	} else {
 		if (result.start_timestamp_ms == 0 && result.end_timestamp_ms == 0) {
 			// No timestamps, do not save the sentence to srt
-			return;
+			return false;
 		}
 
-		obs_log(gf->log_level, "Saving sentence to file %s, sentence #%d",
-			file_path.c_str(), gf->sentence_number);
-		// Append sentence to file in .srt format
-		std::ofstream output_file(file_path, openmode);
-		output_file << gf->sentence_number << std::endl;
-		// use the start and end timestamps to calculate the start and end time in srt format
-		auto format_ts_for_srt = [](std::ofstream &output_stream, uint64_t ts) {
-			uint64_t time_s = ts / 1000;
-			uint64_t time_m = time_s / 60;
-			uint64_t time_h = time_m / 60;
-			uint64_t time_ms_rem = ts % 1000;
-			uint64_t time_s_rem = time_s % 60;
-			uint64_t time_m_rem = time_m % 60;
-			uint64_t time_h_rem = time_h % 60;
-			output_stream << std::setfill('0') << std::setw(2) << time_h_rem << ":"
-				      << std::setfill('0') << std::setw(2) << time_m_rem << ":"
-				      << std::setfill('0') << std::setw(2) << time_s_rem << ","
-				      << std::setfill('0') << std::setw(3) << time_ms_rem;
-		};
-		format_ts_for_srt(output_file, result.start_timestamp_ms);
-		output_file << " --> ";
-		format_ts_for_srt(output_file, result.end_timestamp_ms);
-		output_file << std::endl;
+		obs_log(gf->log_level, "Saving sentence to file %s, sentence #%zu",
+			file_path_utf8.c_str(), sentence_number);
+		try {
+			// Append sentence to file in .srt format
+			std::ofstream output_file(file_path, openmode);
+			if (!output_file.is_open()) {
+				obs_log(LOG_ERROR, "Failed to open SRT output file: %s",
+					file_path_utf8.c_str());
+				return false;
+			}
+			output_file << sentence_number << std::endl;
+			// use the start and end timestamps to calculate the start and end time in srt format
+			auto format_ts_for_srt = [](std::ofstream &output_stream, uint64_t ts) {
+				uint64_t time_s = ts / 1000;
+				uint64_t time_m = time_s / 60;
+				uint64_t time_h = time_m / 60;
+				uint64_t time_ms_rem = ts % 1000;
+				uint64_t time_s_rem = time_s % 60;
+				uint64_t time_m_rem = time_m % 60;
+				uint64_t time_h_rem = time_h % 60;
+				output_stream << std::setfill('0') << std::setw(2) << time_h_rem
+					      << ":" << std::setfill('0') << std::setw(2)
+					      << time_m_rem << ":" << std::setfill('0')
+					      << std::setw(2) << time_s_rem << ","
+					      << std::setfill('0') << std::setw(3) << time_ms_rem;
+			};
+			format_ts_for_srt(output_file, result.start_timestamp_ms);
+			output_file << " --> ";
+			format_ts_for_srt(output_file, result.end_timestamp_ms);
+			output_file << std::endl;
 
-		output_file << sentence << std::endl;
-		output_file << std::endl;
-		output_file.close();
+			output_file << sentence << std::endl;
+			output_file << std::endl;
+			output_file.close();
 
-		if (bump_sentence_number) {
-			gf->sentence_number++;
+			if (bump_sentence_number) {
+				sentence_number++;
+			}
+			return true;
+		} catch (const std::exception &e) {
+			obs_log(LOG_ERROR, "Exception opening/writing/closing SRT file: %s",
+				e.what());
+			return false;
 		}
 	}
+}
+
+void send_sentence_to_file(struct transcription_filter_data *gf,
+			   const DetectionResultWithText &result, const std::string &sentence,
+			   const std::filesystem::path &file_path, bool bump_sentence_number)
+{
+	std::lock_guard<std::mutex> lock(gf->file_output_mutex);
+	write_sentence_to_file_locked(gf, result, sentence, file_path, gf->sentence_number,
+				      bump_sentence_number);
 }
 
 void send_translated_sentence_to_file(struct transcription_filter_data *gf,
@@ -226,7 +289,8 @@ void send_translated_sentence_to_file(struct transcription_filter_data *gf,
 		std::string file_name =
 			output_file_path.substr(0, output_file_path.find_last_of("."));
 		translated_file_path = file_name + "_" + target_lang + "." + file_extension;
-		send_sentence_to_file(gf, result, translated_sentence, translated_file_path, false);
+		send_sentence_to_file(gf, result, translated_sentence,
+				      utf8_to_path(translated_file_path), false);
 	}
 }
 
@@ -288,7 +352,9 @@ void send_caption_to_webvtt(uint64_t possible_end_ts_ms, DetectionResultWithText
 
 void output_text(struct transcription_filter_data *gf, const DetectionResultWithText &result,
 		 uint64_t possible_end_ts, std::string text, std::string output_source,
-		 TranslationType translation_type)
+		 TranslationType translation_type, bool write_to_file = true,
+		 const std::string &original_text = "",
+		 const std::shared_ptr<std::atomic<bool>> &original_written = nullptr)
 {
 	try {
 		obs_log(LOG_DEBUG, "-- outputting text (translation: %d) -- %s", translation_type,
@@ -331,10 +397,38 @@ void output_text(struct transcription_filter_data *gf, const DetectionResultWith
 			}
 		}
 
-		if (gf->save_to_file && gf->output_file_path != "" &&
+		if (write_to_file && gf->save_to_file && !gf->output_file_path.empty() &&
 		    result.result == DETECTION_RESULT_SPEECH) {
+			std::lock_guard<std::mutex> lock(gf->file_output_mutex);
+			if (!result.language.empty() && result.language != "auto" &&
+			    result.language != "unknown") {
+				gf->last_detected_language = result.language;
+			}
+			const std::filesystem::path primary_path =
+				utf8_to_path(gf->output_file_path);
+			const bool is_translated_output = (translation_type != NO_TRANSLATION);
+			const bool should_write_original =
+				gf->save_original_output_file && is_translated_output &&
+				!original_text.empty() && !text.empty() && text != original_text &&
+				(!original_written || !original_written->exchange(true));
+			if (should_write_original) {
+				const std::string lang_code =
+					resolve_original_language_code(gf, result.language);
+				const std::filesystem::path original_path =
+					build_original_output_path(primary_path, lang_code);
+				if (!original_path.empty() && original_path != primary_path) {
+					obs_log(LOG_DEBUG, "-- original file output -- %s",
+						original_text.c_str());
+					if (write_sentence_to_file_locked(
+						    gf, result, original_text, original_path,
+						    gf->original_sentence_number, true)) {
+						gf->last_original_output_path = original_path;
+					}
+				}
+			}
 			obs_log(LOG_DEBUG, "-- file output -- %s", text.c_str());
-			send_sentence_to_file(gf, result, text, gf->output_file_path, true);
+			write_sentence_to_file_locked(gf, result, text, primary_path,
+						      gf->sentence_number, true);
 		}
 #ifdef ENABLE_WEBVTT
 		if (result.result == DETECTION_RESULT_SPEECH) {
@@ -415,18 +509,23 @@ void set_text_callback(uint64_t possible_end_ts, struct transcription_filter_dat
 	bool cloud_translation_overrides_local =
 		should_translate_cloud && (gf->translate_cloud_output == gf->translation_output);
 
+	// Capture pre-translation caption text before translation replaces or alters it
+	const std::string original_text = str_copy;
+	auto original_written = std::make_shared<std::atomic<bool>>(false);
+
 	if (should_translate_cloud) {
 		send_sentence_to_cloud_translation_async(
 			str_copy, gf, result.language,
-			[gf, result,
-			 possible_end_ts](const std::string &translated_sentence_cloud) {
+			[gf, result, possible_end_ts, original_text,
+			 original_written](const std::string &translated_sentence_cloud) {
 				if (!translated_sentence_cloud.empty()) {
 					output_text(gf, result, possible_end_ts,
 						    translated_sentence_cloud,
 						    gf->translate_cloud_output.empty()
 							    ? gf->text_source_name
 							    : gf->translate_cloud_output,
-						    CLOUD_TRANSLATION);
+						    CLOUD_TRANSLATION, true, original_text,
+						    original_written);
 				}
 			});
 	}
@@ -446,7 +545,7 @@ void set_text_callback(uint64_t possible_end_ts, struct transcription_filter_dat
 			output_text(gf, result, possible_end_ts, translated_sentence_local,
 				    gf->translation_output.empty() ? gf->text_source_name
 								   : gf->translation_output,
-				    LOCAL_TRANSLATION);
+				    LOCAL_TRANSLATION, true, original_text, original_written);
 		}
 	}
 
@@ -470,8 +569,11 @@ void set_text_callback(uint64_t possible_end_ts, struct transcription_filter_dat
 			"Skipping caption output as local translation outputs to same source");
 	} else {
 		// not translating or translation outputting to separate source
+		const bool translation_handles_file_output =
+			gf->save_original_output_file &&
+			(should_translate_cloud || should_translate_local);
 		output_text(gf, result, possible_end_ts, str_copy, gf->text_source_name,
-			    NO_TRANSLATION);
+			    NO_TRANSLATION, !translation_handles_file_output);
 	}
 
 	if (!result.text.empty() && (result.result == DETECTION_RESULT_SPEECH ||
@@ -668,15 +770,36 @@ void recording_state_callback(enum obs_frontend_event event, void *data)
 				  transcription_filter_data::webvtt_output_type::Recording);
 #endif
 		if (gf_->save_srt && gf_->save_only_while_recording &&
-		    gf_->output_file_path != "") {
+		    !gf_->output_file_path.empty()) {
 			obs_log(gf_->log_level, "Recording started. Resetting srt file.");
+			std::lock_guard<std::mutex> lock(gf_->file_output_mutex);
+			const std::filesystem::path primary_path =
+				utf8_to_path(gf_->output_file_path);
+			std::error_code ec;
 			// truncate file if it exists
-			if (std::ifstream(gf_->output_file_path)) {
-				std::ofstream output_file(gf_->output_file_path,
+			if (!primary_path.empty() && std::filesystem::exists(primary_path, ec)) {
+				std::ofstream output_file(primary_path,
 							  std::ios::out | std::ios::trunc);
 				output_file.close();
 			}
+			if (gf_->save_original_output_file && !primary_path.empty()) {
+				const std::filesystem::path original_path =
+					!gf_->last_original_output_path.empty()
+						? gf_->last_original_output_path
+						: build_original_output_path(
+							  primary_path,
+							  resolve_original_language_code(gf_, ""));
+				if (!original_path.empty() && original_path != primary_path &&
+				    std::filesystem::exists(original_path, ec)) {
+					std::ofstream orig_output_file(
+						original_path, std::ios::out | std::ios::trunc);
+					orig_output_file.close();
+				}
+			}
 			gf_->sentence_number = 1;
+			gf_->original_sentence_number = 1;
+			gf_->last_original_output_path.clear();
+			gf_->last_detected_language.clear();
 			gf_->start_timestamp_ms = now_ms();
 		}
 	} else if (event == OBS_FRONTEND_EVENT_RECORDING_STOPPING) {
@@ -691,19 +814,23 @@ void recording_state_callback(enum obs_frontend_event event, void *data)
 
 		namespace fs = std::filesystem;
 
-		fs::path outputPath(gf_->output_file_path);
+		std::lock_guard<std::mutex> lock(gf_->file_output_mutex);
+		const fs::path outputPath = utf8_to_path(gf_->output_file_path);
 
 		try {
-			if (!std::filesystem::exists(outputPath)) {
+			if (outputPath.empty() || !std::filesystem::exists(outputPath)) {
 				obs_log(gf_->log_level, "Output file is empty");
 				return;
 			}
 
 			char *recordingFileName = obs_frontend_get_last_recording();
+			if (recordingFileName == nullptr) {
+				return;
+			}
 			std::string recordingFileNameStr(recordingFileName);
 			bfree(recordingFileName);
 
-			fs::path recordingPath(recordingFileNameStr);
+			fs::path recordingPath = utf8_to_path(recordingFileNameStr);
 			fs::path newPath = recordingPath.stem();
 
 			if (gf_->save_srt) {
@@ -712,19 +839,41 @@ void recording_state_callback(enum obs_frontend_event event, void *data)
 			} else {
 				obs_log(gf_->log_level,
 					"Recording stopped. Rename transcript file.");
-				std::string newExtension = outputPath.extension().string();
+				std::string newExtension = path_to_utf8(outputPath.extension());
 
-				if (newExtension == recordingPath.extension().string()) {
+				if (newExtension == path_to_utf8(recordingPath.extension())) {
 					newExtension += ".txt";
 				}
 
-				newPath.replace_extension(newExtension);
+				newPath.replace_extension(utf8_to_path(newExtension));
 			}
 
 			// make sure newPath is next to the recording file
 			newPath = recordingPath.parent_path() / newPath.filename();
 
 			fs::rename(outputPath, newPath);
+
+			if (gf_->save_original_output_file) {
+				const fs::path originalOutputPath =
+					!gf_->last_original_output_path.empty()
+						? gf_->last_original_output_path
+						: build_original_output_path(
+							  outputPath,
+							  resolve_original_language_code(gf_, ""));
+				if (!originalOutputPath.empty() &&
+				    originalOutputPath != outputPath &&
+				    fs::exists(originalOutputPath)) {
+					const std::string lang_code =
+						resolve_original_language_code(gf_, "");
+					const fs::path newOriginalPath =
+						build_original_output_path(newPath, lang_code);
+					if (!newOriginalPath.empty() &&
+					    newOriginalPath != newPath) {
+						fs::rename(originalOutputPath, newOriginalPath);
+					}
+				}
+			}
+			gf_->last_original_output_path.clear();
 		} catch (const std::filesystem::filesystem_error &e) {
 			obs_log(LOG_ERROR, "Error renaming output file - %s", e.what());
 		}

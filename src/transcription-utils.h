@@ -6,6 +6,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 
 // Fix UTF8 string for Windows
 std::string fix_utf8(const std::string &str);
@@ -34,6 +35,16 @@ inline uint64_t now_ns()
 
 // Split a string into words based on spaces
 std::vector<std::string> split_words(const std::string &str_copy);
+
+// Convert a UTF-8 string to std::filesystem::path safely (including Windows non-ASCII paths)
+std::filesystem::path utf8_to_path(const std::string &utf8_str);
+
+// Convert a std::filesystem::path to a UTF-8 std::string
+std::string path_to_utf8(const std::filesystem::path &path);
+
+// Derive the secondary original-language output file path from the primary output path
+std::filesystem::path build_original_output_path(const std::filesystem::path &primary_path,
+						 const std::string &lang_code);
 
 // trim (strip) string from leading and trailing whitespaces
 template<typename StringLike> StringLike trim(const StringLike &str)

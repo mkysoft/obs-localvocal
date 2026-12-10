@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <functional>
 #include <string>
+#include <filesystem>
 
 #include "translation/translation.h"
 #include "translation/translation-includes.h"
@@ -107,7 +108,8 @@ struct transcription_filter_data {
 	// Start begining timestamp in ms since epoch
 	uint64_t start_timestamp_ms;
 	// Sentence counter for srt
-	size_t sentence_number;
+	size_t sentence_number = 1;
+	size_t original_sentence_number = 1;
 	// Minimal subtitle duration in ms
 	size_t min_sub_duration;
 	// Maximal subtitle duration in ms
@@ -150,6 +152,7 @@ struct transcription_filter_data {
 	bool caption_to_stream;
 	bool active = false;
 	bool save_to_file = false;
+	bool save_original_output_file = false;
 	bool save_srt = false;
 	bool truncate_output_file = false;
 	bool save_only_while_recording = false;
@@ -189,6 +192,10 @@ struct transcription_filter_data {
 	std::function<void(const DetectionResultWithText &result)> setTextCallback;
 	// Output file path to write the subtitles
 	std::string output_file_path;
+	std::string input_language = "auto";
+	std::string last_detected_language;
+	std::filesystem::path last_original_output_path;
+	std::mutex file_output_mutex;
 	std::string whisper_model_file_currently_loaded;
 	bool whisper_model_loaded_new;
 
@@ -249,7 +256,11 @@ struct transcription_filter_data {
 #endif
 
 	// ctor
-	transcription_filter_data() : whisper_buf_mutex(), whisper_ctx_mutex(), wshiper_thread_cv()
+	transcription_filter_data()
+		: whisper_buf_mutex(),
+		  whisper_ctx_mutex(),
+		  wshiper_thread_cv(),
+		  file_output_mutex()
 	{
 		// initialize all pointers to nullptr
 		for (size_t i = 0; i < MAX_PREPROC_CHANNELS; i++) {

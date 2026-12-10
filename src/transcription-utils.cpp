@@ -160,3 +160,42 @@ std::vector<std::string> split_words(const std::string &str_copy)
 	}
 	return words;
 }
+
+std::filesystem::path utf8_to_path(const std::string &utf8_str)
+{
+	if (utf8_str.empty()) {
+		return {};
+	}
+#if defined(__cpp_char8_t) && __cpp_char8_t >= 201811L
+	return std::filesystem::path(
+		std::u8string(reinterpret_cast<const char8_t *>(utf8_str.data()), utf8_str.size()));
+#else
+	return std::filesystem::u8path(utf8_str);
+#endif
+}
+
+std::string path_to_utf8(const std::filesystem::path &path)
+{
+#if defined(__cpp_char8_t) && __cpp_char8_t >= 201811L
+	const std::u8string u8 = path.u8string();
+	return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+#else
+	return path.u8string();
+#endif
+}
+
+std::filesystem::path build_original_output_path(const std::filesystem::path &primary_path,
+						 const std::string &lang_code)
+{
+	if (primary_path.empty()) {
+		return {};
+	}
+	const bool has_valid_lang =
+		!lang_code.empty() && lang_code != "auto" && lang_code != "unknown";
+	const std::string effective_lang = has_valid_lang ? lang_code : "original";
+
+	std::filesystem::path filename = primary_path.stem();
+	filename += utf8_to_path("." + effective_lang);
+	filename += primary_path.extension();
+	return primary_path.parent_path() / filename;
+}
